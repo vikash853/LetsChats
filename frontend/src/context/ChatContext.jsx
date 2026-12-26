@@ -3,7 +3,7 @@ import {
   useCallback, useRef,
 } from "react";
 import { conversationsAPI, messagesAPI } from "../services/api";
-import { getSocket } from "../services/socket";
+import { getSocket, subscribeSocket } from "../services/socket";
 import { useAuth } from "./AuthContext";
 
 const ChatContext = createContext(null);
@@ -19,6 +19,7 @@ export const ChatProvider = ({ children }) => {
   const [loadingMessages,    setLoadingMessages]    = useState(false);
   const [notifications,      setNotifications]      = useState({});
   const [gameInvite,         setGameInvite]         = useState(null);
+  const [socket,             setSocket]             = useState(() => getSocket());
   const typingTimers          = useRef({});
   const conversationsRef      = useRef([]);
   const activeConversationRef = useRef(null);
@@ -27,6 +28,7 @@ export const ChatProvider = ({ children }) => {
 
   useEffect(() => { conversationsRef.current = conversations; }, [conversations]);
   useEffect(() => { activeConversationRef.current = activeConversation; }, [activeConversation]);
+  useEffect(() => subscribeSocket(setSocket), []);
 
   const fetchConversations = useCallback(async () => {
     try {
@@ -129,7 +131,6 @@ export const ChatProvider = ({ children }) => {
   }, [activeConversation]);
 
   useEffect(() => {
-    const socket = getSocket();
     if (!socket || !user) return;
 
     const onMessage = (message) => {
@@ -192,7 +193,7 @@ export const ChatProvider = ({ children }) => {
       socket.off("typing:stop",       onTypingStop);
       socket.off("game:invite",       onGameInvite);
     };
-  }, [user]);
+  }, [user, socket]);
 
   const clearGameInvite = useCallback(() => setGameInvite(null), []);
 

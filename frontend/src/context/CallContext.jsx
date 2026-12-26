@@ -3,24 +3,60 @@ import {
 } from "react";
 import { useAuth } from "./AuthContext";
 import { useChat } from "./ChatContext";
-import { getSocket } from "../services/socket";
+import { getSocket, subscribeSocket } from "../services/socket";
 
 const CallContext = createContext(null);
 
-// STUN servers are enough for most home/mobile networks.
-// For strict/symmetric NATs, add TURN credentials via env vars:
-// VITE_TURN_URL, VITE_TURN_USERNAME, VITE_TURN_CREDENTIAL
-const ICE_SERVERS = [
+// ─── ICE / TURN configuration ──────────────────────────────────
+// STUN alone only works when both peers can reach each other directly.
+// On mobile data / strict NAT / different networks a TURN relay is needed.
+// Default: Google + Cloudflare STUN + Metered Open Relay (free, best-effort).
+// Production: create your own TURN credentials (metered.ca / Cloudflare TURN)
+// and set VITE_TURN_URL, VITE_TURN_USERNAME, VITE_TURN_CREDENTIAL (or provide
+// the full array via VITE_ICE_SERVERS as JSON).
+const DEFAULT_ICE_SERVERS = [
   { urls: "stun:stun.l.google.com:19302" },
-  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+  {
+    urls: [
+      "turn:openrelay.metered.ca:80",
+      "turn:openrelay.metered.ca:80?transport=tcp",
+      "turn:openrelay.metered.ca:443",
+      "turns:openrelay.metered.ca:443?transport=tcp",
+    ],
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
 ];
-if (import.meta.env.VITE_TURN_URL) {
-  ICE_SERVERS.push({
-    urls: import.meta.env.VITE_TURN_URL,
-    username: import.meta.env.VITE_TURN_USERNAME,
-    credential: import.meta.env.VITE_TURN_CREDENTIAL,
-  });
-}
+
+const buildIceServers = () => {
+  const raw = import.meta.env.VITE_ICE_SERVERS;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch (_) {
+      console.warn("[call] VITE_ICE_SERVERS is not valid JSON, ignoring");
+    }
+  }
+  const servers = [...DEFAULT_ICE_SERVERS];
+  const turnUrls = (import.meta.env.VITE_TURN_URL || "")
+    .split(",")
+    .map((u) => u.trim())
+    .filter(Boolean);
+  if (turnUrls.length) {
+    servers.push({
+      urls: turnUrls,
+      username: import.meta.env.VITE_TURN_USERNAME || "",
+      credential: import.meta.env.VITE_TURN_CREDENTIAL || "",
+    });
+  }
+  return servers;
+};
+
+const ICE_SERVERS = buildIceServers();
+
+const CONNECT_TIMEOUT_MS = 30000;
 
 const mediaError = (err) => {
   if (err?.name === "NotAllowedError" || err?.name === "SecurityError")
@@ -32,6 +68,8 @@ const mediaError = (err) => {
   return "Could not access microphone/camera.";
 };
 
+const log = (...args) => console.log("[call]", ...args);
+
 export const CallProvider = ({ children }) => {
   const { user } = useAuth();
   const { conversations, activeConversation, selectConversation } = useChat();
@@ -41,7 +79,7 @@ export const CallProvider = ({ children }) => {
   const [remoteStream, setRemoteStream] = useState(null);
   const [micOn, setMicOn]               = useState(true);
   const [camOn, setCamOn]               = useState(true);
-  const [socketReady, setSocketReady]   = useState(() => Boolean(getSocket()));
+  const [socket, setSocket]             = useState(() => getSocket());
 
   const callRef         = useRef(null);
   const pcRef           = useRef(null);
@@ -50,23 +88,28 @@ export const CallProvider = ({ children }) => {
   const pendingIceRef   = useRef([]);
   const timeoutRef      = useRef(null);
 
-  // The socket is created asynchronously after login/refresh; wait for it.
-  useEffect(() => {
-    if (socketReady) return;
-    const t = setInterval(() => {
-      if (getSocket()) setSocketReady(true);
-    }, 300);
-    return () => clearInterval(t);
-  }, [socketReady]);
+  // Track the live socket instance (it is created asynchronously after login/refresh)
+  useEffect(() => subscribeSocket(setSocket), []);
 
   const updateCall = useCallback((next) => {
     callRef.current = next;
     setCall(next);
   }, []);
 
+  const clearTimer = useCallback(() => {
+    if (timeoutRef.current) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+  }, []);
+
   const sendDirect = useCallback((recipientId, event, data) => {
     const socket = getSocket();
-    if (!socket || !recipientId || !user?._id) return;
+    if (!socket || !recipientId || !user?._id) {
+      console.warn("[call] socket not ready, cannot send", event);
+      return;
+    }
+    log("→", event, recipientId, socket.connected ? "connected" : "NOT-connected");
     socket.emit("message:direct", {
       recipientId,
       event,
@@ -75,15 +118,13 @@ export const CallProvider = ({ children }) => {
   }, [user?._id]);
 
   const cleanupMedia = useCallback(() => {
-    if (timeoutRef.current) {
-      clearTimeout(timeoutRef.current);
-      timeoutRef.current = null;
-    }
+    clearTimer();
     if (pcRef.current) {
       try {
         pcRef.current.onicecandidate = null;
         pcRef.current.ontrack = null;
         pcRef.current.onconnectionstatechange = null;
+        pcRef.current.oniceconnectionstatechange = null;
         pcRef.current.close();
       } catch (_) {}
       pcRef.current = null;
@@ -96,13 +137,25 @@ export const CallProvider = ({ children }) => {
     pendingIceRef.current = [];
     setLocalStream(null);
     setRemoteStream(null);
-  }, []);
+  }, [clearTimer]);
 
   const endWithMessage = useCallback((message) => {
     cleanupMedia();
     const cur = callRef.current;
     if (cur) updateCall({ ...cur, status: "ended", message, startedAt: null });
   }, [cleanupMedia, updateCall]);
+
+  const startConnectTimer = useCallback((callId, peerId) => {
+    clearTimer();
+    timeoutRef.current = setTimeout(() => {
+      const c = callRef.current;
+      if (c && c.callId === callId && c.status !== "active" && c.status !== "ended") {
+        log("connect timeout");
+        sendDirect(peerId, "call:end", { callId });
+        endWithMessage("Connection failed. Try a different network or add a TURN server.");
+      }
+    }, CONNECT_TIMEOUT_MS);
+  }, [clearTimer, sendDirect, endWithMessage]);
 
   const flushIce = useCallback(async (pc) => {
     const queued = pendingIceRef.current;
@@ -111,7 +164,7 @@ export const CallProvider = ({ children }) => {
       try {
         await pc.addIceCandidate(new RTCIceCandidate(candidate));
       } catch (err) {
-        console.error("addIceCandidate:", err);
+        console.warn("[call] addIceCandidate:", err.message);
       }
     }
   }, []);
@@ -130,25 +183,48 @@ export const CallProvider = ({ children }) => {
     };
 
     pc.ontrack = (e) => {
+      log("remote track", e.track.kind);
       if (!remoteTracksRef.current.includes(e.track)) remoteTracksRef.current.push(e.track);
       setRemoteStream(new MediaStream(remoteTracksRef.current));
+    };
+
+    const markActive = () => {
+      const cur = callRef.current;
+      if (!cur || cur.callId !== callId) return;
+      if (cur.status !== "active") {
+        clearTimer();
+        log("connected ✅");
+        updateCall({ ...cur, status: "active", startedAt: Date.now() });
+      }
     };
 
     pc.onconnectionstatechange = () => {
       const cur = callRef.current;
       if (!cur || cur.callId !== callId) return;
+      log("connectionState:", pc.connectionState);
       if (pc.connectionState === "connected") {
-        if (cur.status !== "active") {
-          updateCall({ ...cur, status: "active", startedAt: Date.now() });
-        }
+        markActive();
       } else if (pc.connectionState === "failed") {
         sendDirect(peerId, "call:end", { callId });
-        endWithMessage("Connection failed");
+        endWithMessage("Connection failed. Try a different network or add a TURN server.");
+      }
+    };
+
+    // Safari / older browsers
+    pc.oniceconnectionstatechange = () => {
+      const cur = callRef.current;
+      if (!cur || cur.callId !== callId) return;
+      log("iceConnectionState:", pc.iceConnectionState);
+      if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+        markActive();
+      } else if (pc.iceConnectionState === "failed") {
+        sendDirect(peerId, "call:end", { callId });
+        endWithMessage("Connection failed. Try a different network or add a TURN server.");
       }
     };
 
     return pc;
-  }, [sendDirect, updateCall, endWithMessage]);
+  }, [sendDirect, updateCall, endWithMessage, clearTimer]);
 
   // ── Outgoing call ────────────────────────────────────────────
   const startCall = useCallback(async (conversation, type = "audio") => {
@@ -163,7 +239,8 @@ export const CallProvider = ({ children }) => {
       updateCall({
         callId: "unsupported", conversationId: conversation._id, type,
         direction: "outgoing", status: "ended", peerId: peer._id, peer,
-        message: "Voice/video calls are not supported in this browser.", startedAt: null,
+        message: "Voice/video calls are not supported in this browser.",
+        startedAt: null,
       });
       return;
     }
@@ -200,6 +277,8 @@ export const CallProvider = ({ children }) => {
         },
       });
 
+      // "No answer" timeout — cancelled once the call becomes active
+      clearTimer();
       timeoutRef.current = setTimeout(() => {
         const c = callRef.current;
         if (c && c.callId === callId && (c.status === "outgoing" || c.status === "connecting")) {
@@ -210,7 +289,7 @@ export const CallProvider = ({ children }) => {
     } catch (err) {
       if (callRef.current?.callId === callId) endWithMessage(mediaError(err));
     }
-  }, [user, cleanupMedia, updateCall, sendDirect, endWithMessage]);
+  }, [user, cleanupMedia, updateCall, sendDirect, endWithMessage, clearTimer]);
 
   // ── Accept incoming call ─────────────────────────────────────
   const acceptCall = useCallback(async () => {
@@ -224,6 +303,7 @@ export const CallProvider = ({ children }) => {
     }
 
     updateCall({ ...c, status: "connecting" });
+    startConnectTimer(c.callId, c.peerId);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
@@ -250,7 +330,7 @@ export const CallProvider = ({ children }) => {
       sendDirect(c.peerId, "call:reject", { callId: c.callId });
       endWithMessage(mediaError(err));
     }
-  }, [sendDirect, updateCall, endWithMessage, createPeer, conversations, activeConversation, selectConversation]);
+  }, [sendDirect, updateCall, endWithMessage, createPeer, conversations, activeConversation, selectConversation, startConnectTimer]);
 
   const rejectCall = useCallback(() => {
     const c = callRef.current;
@@ -293,9 +373,7 @@ export const CallProvider = ({ children }) => {
 
   // ── Signaling listeners ──────────────────────────────────────
   useEffect(() => {
-    if (!user?._id || !socketReady) return;
-    const socket = getSocket();
-    if (!socket) return;
+    if (!user?._id || !socket) return;
 
     const matches = (d) => {
       const cur = callRef.current;
@@ -303,6 +381,7 @@ export const CallProvider = ({ children }) => {
     };
 
     const onInvite = (d) => {
+      log("← call:invite", d);
       if (!d?.callId || !d?.from) return;
       const cur = callRef.current;
       if (cur && cur.status !== "ended") {
@@ -327,15 +406,18 @@ export const CallProvider = ({ children }) => {
 
     const onAccept = async (d) => {
       if (!matches(d)) return;
+      log("← call:accept");
       const cur = callRef.current;
       if (cur.direction !== "outgoing") return;
       updateCall({ ...cur, status: "connecting" });
+      startConnectTimer(cur.callId, cur.peerId);
       try {
         const pc = createPeer(cur.callId, cur.peerId);
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         sendDirect(cur.peerId, "call:offer", { callId: cur.callId, sdp: pc.localDescription });
       } catch (err) {
+        console.error("[call] createOffer failed:", err);
         sendDirect(cur.peerId, "call:end", { callId: cur.callId });
         endWithMessage("Could not start call");
       }
@@ -343,17 +425,20 @@ export const CallProvider = ({ children }) => {
 
     const onReject = (d) => {
       if (!matches(d)) return;
+      log("← call:reject");
       const cur = callRef.current;
       if (cur.direction === "outgoing") endWithMessage("Call declined");
     };
 
     const onBusy = (d) => {
       if (!matches(d)) return;
+      log("← call:busy");
       endWithMessage("User is busy on another call");
     };
 
     const onOffer = async (d) => {
       if (!matches(d)) return;
+      log("← call:offer");
       const cur = callRef.current;
       const pc = pcRef.current;
       if (!pc || cur.direction !== "incoming") return;
@@ -364,6 +449,7 @@ export const CallProvider = ({ children }) => {
         await pc.setLocalDescription(answer);
         sendDirect(cur.peerId, "call:answer", { callId: cur.callId, sdp: pc.localDescription });
       } catch (err) {
+        console.error("[call] answer failed:", err);
         sendDirect(cur.peerId, "call:end", { callId: cur.callId });
         endWithMessage("Could not connect call");
       }
@@ -371,6 +457,7 @@ export const CallProvider = ({ children }) => {
 
     const onAnswer = async (d) => {
       if (!matches(d)) return;
+      log("← call:answer");
       const cur = callRef.current;
       const pc = pcRef.current;
       if (!pc || cur.direction !== "outgoing") return;
@@ -378,6 +465,7 @@ export const CallProvider = ({ children }) => {
         await pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
         await flushIce(pc);
       } catch (err) {
+        console.error("[call] setRemoteDescription failed:", err);
         sendDirect(cur.peerId, "call:end", { callId: cur.callId });
         endWithMessage("Could not connect call");
       }
@@ -396,6 +484,7 @@ export const CallProvider = ({ children }) => {
 
     const onEnd = (d) => {
       if (!matches(d)) return;
+      log("← call:end");
       const cur = callRef.current;
       cleanupMedia();
       if (cur.status === "active") {
@@ -424,7 +513,7 @@ export const CallProvider = ({ children }) => {
       socket.off("call:ice", onIce);
       socket.off("call:end", onEnd);
     };
-  }, [user?._id, socketReady, sendDirect, updateCall, cleanupMedia, createPeer, endWithMessage, flushIce]);
+  }, [user?._id, socket, sendDirect, updateCall, cleanupMedia, createPeer, endWithMessage, flushIce, startConnectTimer]);
 
   // Stop media if provider unmounts
   useEffect(() => () => cleanupMedia(), [cleanupMedia]);

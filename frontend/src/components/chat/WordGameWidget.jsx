@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { useChat } from "../../context/ChatContext";
 import { useAuth } from "../../context/AuthContext";
-import { getSocket } from "../../services/socket";
+import { getSocket, subscribeSocket } from "../../services/socket";
 
 const WIN_LINES = [
   [0,1,2],[3,4,5],[6,7,8],
@@ -66,6 +66,7 @@ export default function WordGameWidget({ onClose }) {
   }, [activeConversation, user._id]);
 
   const [game, setGame] = useState(() => freshGame());
+  const [socket, setSocket] = useState(() => getSocket());
   const [guestPresent, setGuestPresent] = useState(false);
   const [synced, setSynced] = useState(role === "host");
   const [shared, setShared] = useState(false);
@@ -73,6 +74,7 @@ export default function WordGameWidget({ onClose }) {
 
   const gameRef = useRef(game);
   useEffect(() => { gameRef.current = game; }, [game]);
+  useEffect(() => subscribeSocket(setSocket), []);
   const invitingRef = useRef(false);
 
   const emitTo = useCallback((recipientId, event, data) => {
@@ -124,7 +126,6 @@ export default function WordGameWidget({ onClose }) {
 
   // ── Socket sync ──────────────────────────────────────────────
   useEffect(() => {
-    const socket = getSocket();
     if (!socket || !conversationId) return;
 
     setShared(false);
@@ -243,7 +244,7 @@ export default function WordGameWidget({ onClose }) {
       }
       socket.off("connect", doHandshake);
     };
-  }, [conversationId, role, hostId, guestId, user._id, emitTo, broadcastState, hostApplyMove, commitHostState, participantKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [conversationId, role, hostId, guestId, user._id, socket, emitTo, broadcastState, hostApplyMove, commitHostState, participantKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Derived state ────────────────────────────────────────────
   const board = game.board;
