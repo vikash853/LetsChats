@@ -74,7 +74,7 @@ export default function CallOverlay() {
               </div>
               <span style={S.timer}>● {formatDuration(seconds)}</span>
             </div>
-            <div style={S.controls}>
+            <div style={{ ...S.controls, ...S.videoControls }}>
               <button onClick={toggleMic} style={S.ctrlBtn} title={micOn ? "Mute" : "Unmute"}>
                 <span style={S.ctrlIcon}>{micOn ? "🎤" : "🔇"}</span>
                 <span style={S.ctrlLabel}>{micOn ? "Mute" : "Unmute"}</span>
@@ -228,8 +228,15 @@ const S = {
   },
   ctrlBtn: {
     display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4,
-    width: 76, padding: "10px 0", borderRadius: 18, cursor: "pointer",
+    width: 76, padding: "10px 0", borderRadius: 18, cursor: "pointer", flexShrink: 0,
     background: "rgba(255,255,255,.12)", border: "1px solid rgba(255,255,255,.18)", color: "#fff",
+  },
+  // Controls inside the video card must be overlaid on top of the video,
+  // otherwise they end up below the 100%-height video and get clipped.
+  videoControls: {
+    position: "absolute", left: 0, right: 0, bottom: 0, zIndex: 3,
+    padding: "30px 12px 18px", gap: 14,
+    background: "linear-gradient(0deg, rgba(0,0,0,.78) 0%, rgba(0,0,0,.35) 55%, transparent 100%)",
   },
   ctrlIcon: { fontSize: 20, lineHeight: 1 },
   ctrlLabel: { fontSize: 10, fontWeight: 600, color: "rgba(255,255,255,.8)" },
