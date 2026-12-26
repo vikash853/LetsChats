@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useChat }        from "../../context/ChatContext";
 import { useAuth }        from "../../context/AuthContext";
+import { useCall }        from "../../context/CallContext";
 import MessageBubble      from "./MessageBubble";
 import MessageInput       from "./MessageInput";
 import Avatar             from "../ui/Avatar";
@@ -53,7 +54,7 @@ const ProfilePanel = ({ profileUser, isOnline, onClose }) => (
     <div className="flex flex-col items-center px-6 pt-8 pb-4 gap-3">
       <Avatar user={profileUser} size="xl" showOnline isOnline={isOnline} />
       <div className="text-center">
-        <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">{profileUser.username}</h2>
+        <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">{profileUser.username || (profileUser.email ? profileUser.email.split("@")[0] : "Unknown")}</h2>
         <p className="text-sm text-slate-500 mt-0.5">{profileUser.email}</p>
       </div>
       <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium
@@ -92,6 +93,7 @@ const ProfilePanel = ({ profileUser, isOnline, onClose }) => (
 
 const ChatWindow = ({ onBack }) => {
   const { user } = useAuth();
+  const { call, startCall } = useCall();
   const { activeConversation, messages, typingUsers, loadingMessages, onlineUsers } = useChat();
 
   const bottomRef       = useRef(null);
@@ -186,6 +188,30 @@ const ChatWindow = ({ onBack }) => {
               }
             </p>
           </div>
+
+          {/* Voice call */}
+          {!activeConversation.isGroup && other && (
+            <button onClick={() => startCall(activeConversation, "audio")}
+              disabled={Boolean(call && call.status !== "ended")}
+              title="Voice call"
+              className="p-2 rounded-xl text-slate-400 hover:text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+              <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.95.68l1.5 4.5a1 1 0 01-.5 1.21l-2.26 1.13a11.04 11.04 0 005.42 5.42l1.13-2.26a1 1 0 011.21-.5l4.5 1.5a1 1 0 01.68.95V19a2 2 0 01-2 2h-1C9.72 21 3 14.28 3 6V5z"/>
+              </svg>
+            </button>
+          )}
+
+          {/* Video call */}
+          {!activeConversation.isGroup && other && (
+            <button onClick={() => startCall(activeConversation, "video")}
+              disabled={Boolean(call && call.status !== "ended")}
+              title="Video call"
+              className="p-2 rounded-xl text-slate-400 hover:text-brand-500 hover:bg-brand-50 dark:hover:bg-brand-500/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+              <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M15 10l4.55-2.27A1 1 0 0121 8.7v6.6a1 1 0 01-1.45.9L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"/>
+              </svg>
+            </button>
+          )}
 
           {/* Search button */}
           <button onClick={() => setShowSearch(true)} title="Search messages"
